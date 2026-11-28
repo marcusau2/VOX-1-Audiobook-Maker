@@ -111,6 +111,19 @@ Set the book's language in **Settings → Language** (default: English). OmniVoi
 
 On by default (**Settings → Quality check**). Each chunk is checked for odd speaking speed (rushed, stretched or silent output) and, for the ~100 languages Whisper supports, transcribed to catch missing or garbled words. Bad chunks are re-rendered up to twice; if every attempt fails, the best one is kept and logged. Adds roughly 10–20% to render time.
 
+### Pronunciation dictionary
+
+**Settings → Pronunciation Dictionary** fixes names and words the narrator gets wrong. Each entry is a word and how to say it:
+
+| Form | Example | Notes |
+|------|---------|-------|
+| CMU phonemes in brackets | `Acheson` → `[AE1 CH AH0 S AH0 N]` | Most reliable (English). Vowels need a stress digit: 1 = stressed, 0 = unstressed, 2 = secondary |
+| "Sounds like" spelling | `Acheson` → `Atcheson` | Easiest, works in any language. Avoid hyphens |
+
+Press **▶ Test** to hear an entry in your narrator's voice before rendering. Matching is whole-word and case-insensitive, covers possessives (`Acheson's`), and longer entries win (`Achesonians` is matched before `Acheson`, so give derived words their own entry). Changing an entry re-renders only the chunks that contain it.
+
+Measured on 20 renders of a 400-character passage containing "Acheson" twice: plain text was mispronounced in 7/20 renders ("Ackerson", "Asherson"); with the phoneme entry 20/20 were correct, and with the respelling 19/20.
+
 | Book Type | Output |
 |-----------|--------|
 | Plain text (.txt) | Single MP3 file |

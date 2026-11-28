@@ -116,6 +116,56 @@ def all_language_names():
 
 
 # ============================================================================
+# PRONUNCIATION DICTIONARY
+# ============================================================================
+
+# CMU / ARPAbet phonemes understood by OmniVoice's bracket syntax, e.g.
+# "[AE1 CH AH0 S AH0 N]" for "Acheson". Vowels take a stress digit:
+# 1 = primary, 2 = secondary, 0 = unstressed.
+ARPABET_VOWELS = {"AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW"}
+ARPABET_CONSONANTS = {"B", "CH", "D", "DH", "F", "G", "HH", "JH", "K", "L", "M", "N", "NG", "P", "R", "S",
+                      "SH", "T", "TH", "V", "W", "Y", "Z", "ZH"}
+
+
+def normalize_pronunciation(value):
+    """Validate a dictionary entry's pronunciation and return it cleaned up.
+
+    Two forms are accepted:
+      * phonemes in brackets: "[AE1 CH AH0 S AH0 N]" (English, most reliable)
+      * a "sounds like" respelling: "Atcheson" (any language)
+    Raises ValueError with a helpful message for malformed phonemes.
+    """
+    value = " ".join(str(value).split())
+    if not value:
+        raise ValueError("Pronunciation is empty.")
+    if not value.startswith("["):
+        if "[" in value or "]" in value:
+            raise ValueError("Use brackets only around a full phoneme spelling, e.g. [AE1 CH AH0 S AH0 N].")
+        return value
+    if not value.endswith("]"):
+        raise ValueError("Phoneme spelling must end with ']'.")
+    tokens = value[1:-1].upper().split()
+    if not tokens:
+        raise ValueError("Phoneme spelling is empty.")
+    bad = []
+    for tok in tokens:
+        base, stress = tok.rstrip("012"), tok[len(tok.rstrip("012")):]
+        if base in ARPABET_VOWELS and stress in ("0", "1", "2"):
+            continue
+        if base in ARPABET_VOWELS and stress == "":
+            bad.append(f"{tok} (vowels need a stress digit: {tok}0, {tok}1 or {tok}2)")
+        elif base in ARPABET_CONSONANTS and stress == "":
+            continue
+        else:
+            bad.append(tok)
+    if bad:
+        raise ValueError("Unknown phoneme(s): " + ", ".join(bad) +
+                         "\nVowels: " + " ".join(sorted(ARPABET_VOWELS)) +
+                         "\nConsonants: " + " ".join(sorted(ARPABET_CONSONANTS)))
+    return "[" + " ".join(tokens) + "]"
+
+
+# ============================================================================
 # SMART IMPORT (reference clip selection)
 # ============================================================================
 
@@ -266,6 +316,8 @@ class AudioEngine:
         self.class_temperature = class_temperature
         self.speed = speed
         self.quality_check = quality_check
+        self.pronunciations = {}
+        self._pron_re = None
         try:
             self.set_language(language)
         except ValueError as e:
@@ -783,7 +835,9 @@ class AudioEngine:
         items = []  # dicts: text, pause_ms, chapter, path
         for ci, ch in enumerate(chapters):
             for text, pause in self._plan_chunks(ch["text"], self.chunk_size):
-                key = hashlib.md5((base + text).encode('utf-8')).hexdigest()[:16]
+                # Keyed on the text actually spoken, so editing the
+                # pronunciation dictionary re-renders only affected chunks.
+                key = hashlib.md5((base + self._prepare_text(text)).encode('utf-8')).hexdigest()[:16]
                 items.append({"text": text, "pause": pause, "chapter": ci,
                               "path": os.path.join(cache_dir, f"{key}.wav")})
         if not items:
@@ -1019,11 +1073,48 @@ class AudioEngine:
     _SENTENCE_END = '.!?。！？;؟।'
     _CLOSING = set('"\')]”’』」）»')
 
+    def set_pronunciations(self, entries):
+        """entries: {word_or_phrase: pronunciation}. Matching is whole-word and
+        case-insensitive; possessives ("Acheson's") match too. Longer entries
+        win over shorter ones ("Achesonians" before "Acheson")."""
+        clean = {}
+        for word, pron in (entries or {}).items():
+            word = " ".join(str(word).split())
+            if word:
+                clean[word] = normalize_pronunciation(pron)
+        self.pronunciations = clean
+        if clean:
+            words = sorted(clean, key=len, reverse=True)
+            self._pron_lookup = {w.lower(): clean[w] for w in words}
+            self._pron_re = re.compile(r"(?<![\w\[])(" + "|".join(re.escape(w) for w in words) + r")(?![\w\]])",
+                                       re.IGNORECASE)
+        else:
+            self._pron_re = None
+
+    def _apply_pronunciations(self, text):
+        if not self._pron_re:
+            return text
+        return self._pron_re.sub(lambda m: self._pron_lookup[m.group(1).lower()], text)
+
     def _prepare_text(self, text):
-        """Final per-chunk text cleanup before synthesis."""
+        """Final per-chunk text cleanup before synthesis. (The quality check
+        compares against the original text, not this.)"""
         if self._is_english():
             text = self._normalize_numbers_for_tts(text)
-        return text
+        return self._apply_pronunciations(text)
+
+    def preview_pronunciation(self, word, pronunciation, voice_path=None, output_filename="preview_pronunciation.wav"):
+        """Speak a word with a candidate pronunciation (in the master voice if given)."""
+        pron = normalize_pronunciation(pronunciation)
+        text = f"{pron}. I said, {pron}, and I will say it once more: {pron}."
+        kw = self._gen_kwargs()
+        kw.update(fade_duration=0.1, pad_duration=0.1)
+        if voice_path and os.path.exists(voice_path):
+            kw["voice_clone_prompt"] = self._make_voice_prompt(voice_path)
+        wav = self.model.generate(text=text, **kw)[0]
+        out = os.path.join(self.output_dir, output_filename)
+        sf.write(out, self._to_numpy(wav), self.model.sampling_rate)
+        return out
 
     def _normalize_numbers_for_tts(self, text):
         """Rewrite symbols OmniVoice reads poorly into spoken words (English)."""

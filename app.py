@@ -1,5 +1,6 @@
 import customtkinter as ctk
 import tkinter as tk
+from tkinter import ttk
 import threading
 import os
 import sys
@@ -92,6 +93,7 @@ class Vox1App(ctk.CTk):
             "last_voice": None,
             "language": "English",
             "quality_check": True,
+            "pronunciations": {},
             "batch_size": 2,
             "chunk_size": 400,
             "guidance_scale": 2.0,
@@ -751,10 +753,11 @@ class Vox1App(ctk.CTk):
     def _setup_advanced_tab(self):
         """Setup the Advanced Settings tab with performance tuning options."""
         self.tab_advanced.grid_columnconfigure(0, weight=1)
+        self.tab_advanced.grid_rowconfigure(0, weight=1)
 
         # Main scrollable frame
         self.advanced_scroll = T.SmoothScrollableFrame(self.tab_advanced)
-        self.advanced_scroll.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
+        self.advanced_scroll.grid(row=0, column=0, sticky="nsew", padx=4, pady=(0, 4))
         self.advanced_scroll.grid_columnconfigure(0, weight=1)
 
         # Header
@@ -798,6 +801,11 @@ class Vox1App(ctk.CTk):
 
         sep0 = ctk.CTkFrame(top, height=2, fg_color="gray30")
         sep0.grid(row=6, column=0, sticky="ew", pady=15)
+
+        self._setup_pronunciation_section(top, row=7)
+
+        sep_p = ctk.CTkFrame(top, height=2, fg_color="gray30")
+        sep_p.grid(row=10, column=0, sticky="ew", pady=15)
 
         # Performance Tuning Section
         perf_label = ctk.CTkLabel(self.advanced_scroll, text="🔧 Performance Tuning",
@@ -1021,6 +1029,129 @@ class Vox1App(ctk.CTk):
                                  fg_color="#55cc55", hover_color="#44aa44", width=150)
         apply_btn.grid(row=0, column=2, padx=5)
 
+    # ------------------------------------------------------------------
+    # Pronunciation dictionary
+    # ------------------------------------------------------------------
+
+    def _setup_pronunciation_section(self, parent, row):
+        ctk.CTkLabel(parent, text="🗣️ Pronunciation Dictionary", font=T.font(16, "bold")).grid(
+            row=row, column=0, sticky="w", pady=(0, 5))
+        T.hint(parent,
+               "Fix names and words the narrator says wrong. Changes apply to every render (only affected chunks re-render).\n"
+               "   • Phonemes in brackets are the most reliable (English): Acheson → [AE1 CH AH0 S AH0 N]\n"
+               "     Vowels need a stress digit (1 = stressed, 0 = unstressed). Look words up at cmudict / "
+               "an online ARPAbet converter.\n"
+               "   • Or type a 'sounds like' spelling (any language): Brzezinski → Bruh zhin skee\n"
+               "   • Always press ▶ Test to hear it in your narrator's voice. Matching ignores case and covers "
+               "possessives (Acheson's).",
+               wraplength=900).grid(row=row + 1, column=0, sticky="w", pady=(0, 8))
+
+        box = ctk.CTkFrame(parent, fg_color=T.SURFACE, corner_radius=T.RADIUS, border_width=1, border_color=T.BORDER)
+        box.grid(row=row + 2, column=0, sticky="ew")
+        box.grid_columnconfigure(1, weight=1)
+        form = ctk.CTkFrame(box, fg_color="transparent")
+        form.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(12, 6))
+        form.grid_columnconfigure(1, weight=1)
+        self.pron_word = ctk.CTkEntry(form, placeholder_text="Word or name (e.g. Acheson)", width=210,
+                                      font=T.font(13), fg_color=T.SURFACE_2)
+        self.pron_word.grid(row=0, column=0, padx=(0, 8), sticky="ew")
+        self.pron_value = ctk.CTkEntry(form, placeholder_text="[AE1 CH AH0 S AH0 N]  or  sounds-like spelling",
+                                       font=T.font(13), fg_color=T.SURFACE_2)
+        self.pron_value.grid(row=0, column=1, padx=(0, 8), sticky="ew")
+        self.pron_test_btn = T.button(form, "▶ Test", self._test_pronunciation, kind="neutral", width=80)
+        self.pron_test_btn.grid(row=0, column=2, padx=(0, 6))
+        T.button(form, "Save", self._save_pronunciation, kind="success", width=70).grid(row=0, column=3, padx=(0, 6))
+        T.button(form, "Remove", self._remove_pronunciation, kind="danger", width=80).grid(row=0, column=4)
+
+        T.style_treeview(self)
+        s = T.ui_scale(self)
+        self.pron_tree = ttk.Treeview(box, columns=("word", "pron"), show="headings", style="Vox.Treeview",
+                                      selectmode="browse", height=6)
+        self.pron_tree.heading("word", text="Word", anchor="w")
+        self.pron_tree.heading("pron", text="Say it as", anchor="w")
+        self.pron_tree.column("word", width=int(200 * s), stretch=False)
+        self.pron_tree.column("pron", width=int(400 * s), stretch=True)
+        self.pron_tree.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 12))
+        self.pron_tree.bind("<<TreeviewSelect>>", self._on_pron_select)
+        self._refresh_pron_table()
+
+    def _refresh_pron_table(self):
+        t = self.pron_tree
+        t.delete(*t.get_children())
+        for word, pron in sorted(self.settings.get("pronunciations", {}).items(), key=lambda kv: kv[0].lower()):
+            t.insert("", "end", iid=word, values=(word, pron))
+
+    def _on_pron_select(self, _event=None):
+        sel = self.pron_tree.selection()
+        if not sel:
+            return
+        word = sel[0]
+        self.pron_word.delete(0, "end"); self.pron_word.insert(0, word)
+        self.pron_value.delete(0, "end"); self.pron_value.insert(0, self.settings["pronunciations"].get(word, ""))
+
+    def _read_pron_form(self):
+        from backend import normalize_pronunciation
+        word = " ".join(self.pron_word.get().split())
+        if not word:
+            raise ValueError("Enter the word or name to fix.")
+        return word, normalize_pronunciation(self.pron_value.get())
+
+    def _push_pronunciations(self):
+        if self.engine:
+            self.engine.set_pronunciations(self.settings.get("pronunciations", {}))
+
+    def _save_pronunciation(self):
+        try:
+            word, pron = self._read_pron_form()
+        except ValueError as e:
+            messagebox.showerror("Pronunciation", str(e))
+            return
+        prons = self.settings.setdefault("pronunciations", {})
+        for existing in list(prons):  # replace case-insensitively
+            if existing.lower() == word.lower():
+                del prons[existing]
+        prons[word] = pron
+        self._save_settings()
+        self._push_pronunciations()
+        self._refresh_pron_table()
+        self.log(f"Pronunciation saved: {word} → {pron}")
+
+    def _remove_pronunciation(self):
+        word = " ".join(self.pron_word.get().split())
+        prons = self.settings.get("pronunciations", {})
+        match = next((w for w in prons if w.lower() == word.lower()), None)
+        if not match:
+            return
+        del prons[match]
+        self._save_settings()
+        self._push_pronunciations()
+        self._refresh_pron_table()
+        self.pron_word.delete(0, "end"); self.pron_value.delete(0, "end")
+        self.log(f"Pronunciation removed: {match}")
+
+    def _test_pronunciation(self):
+        if not self.engine:
+            messagebox.showinfo("Pronunciation", "The engine is still loading.")
+            return
+        try:
+            word, pron = self._read_pron_form()
+        except ValueError as e:
+            messagebox.showerror("Pronunciation", str(e))
+            return
+        self.pron_test_btn.configure(state="disabled", text="...")
+        voice = self.master_voice_path
+
+        def run():
+            try:
+                path = self.engine.preview_pronunciation(word, pron, voice_path=voice)
+                self.ui(lambda: os.startfile(path))
+            except Exception as e:
+                self.log(traceback.format_exc())
+                self.ui(lambda m=str(e): messagebox.showerror("Pronunciation", m))
+            finally:
+                self.ui(lambda: self.pron_test_btn.configure(state="normal", text="▶ Test"))
+        threading.Thread(target=run, daemon=True).start()
+
     def _update_batch_label(self, value):
         """Update the batch size label when slider moves."""
         self.batch_value_label.configure(text=f"Current: {int(float(value))}")
@@ -1138,6 +1269,13 @@ class Vox1App(ctk.CTk):
                     language=s.get("language", "English"),
                     quality_check=s.get("quality_check", True),
                 )
+                try:
+                    self.engine.set_pronunciations(s.get("pronunciations", {}))
+                    if s.get("pronunciations"):
+                        self.log(f"Pronunciation dictionary: {len(s['pronunciations'])} entr"
+                                 f"{'y' if len(s['pronunciations']) == 1 else 'ies'} loaded")
+                except ValueError as e:
+                    self.log(f"Pronunciation dictionary has an invalid entry and was skipped: {e}")
                 self.set_status(f"Ready  ·  OmniVoice  ·  {self.engine.language_name}", "ready")
                 self.ui(lambda: self.engine_pill.configure(text="●  Engine ready"))
                 self.ui(lambda: self.gen_btn.configure(state="normal"))
