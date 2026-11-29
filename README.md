@@ -94,7 +94,7 @@ Click **Send to Studio →** when ready. (You can also load a `.txt` or `.json` 
 ### Step 3 — Render (Studio)
 
 1. Confirm the narrator voice and the book are loaded
-2. Optionally add **background music** (cycle through tracks, or pick a track per chapter in BookSmith)
+2. Optionally add **background music** (see below)
 3. Click **Render Audiobook** — progress shows % done and time remaining
 
 | Book source | Output |
@@ -106,6 +106,14 @@ Click **Send to Studio →** when ready. (You can also load a `.txt` or `.json` 
 Output is saved under `Output/<Book Title>/` and loudness-normalized to −19 LUFS (peaks under −3 dB), in line with common audiobook standards.
 
 **Stopped or crashed renders resume automatically.** Every finished chunk is cached, so rendering the same book again with the same voice and settings picks up where it left off.
+
+### Background Music (Studio, experimental)
+
+- Tick **Mix background music under the narration** and add one or more music files (MP3/WAV/FLAC/OGG/M4A)
+- **Cycle through tracks** — tracks play in order (or randomly, with no immediate repeats) and continue across the book
+- **Choose per chapter** — pick a track for each chapter in BookSmith's 🎵 column
+- Adjust music volume (default −25 dB) and the crossfade between tracks / chapter fade in and out
+- Music is mixed beneath the narration and baked into the final export
 
 ---
 
