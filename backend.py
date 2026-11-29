@@ -41,7 +41,10 @@ import subprocess
 import json
 import hashlib
 import random
+import re
+import difflib
 import warnings
+import numpy as np
 
 # Suppress noisy Whisper/transformers deprecation warnings
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -59,126 +62,241 @@ try:
     logging.getLogger("transformers").setLevel(logging.ERROR)
 except Exception:
     pass
+# ============================================================================
+# LANGUAGES
+# ============================================================================
+
+# Shown first in the language picker. OmniVoice supports 600+ languages; any
+# other supported name (e.g. "Swahili") or ISO code (e.g. "sw") can be typed in.
+COMMON_LANGUAGES = [
+    "Auto-detect", "English", "Spanish", "French", "German", "Italian",
+    "Portuguese", "Dutch", "Polish", "Russian", "Ukrainian", "Czech", "Swedish",
+    "Norwegian", "Danish", "Finnish", "Greek", "Turkish", "Arabic", "Hebrew",
+    "Persian", "Hindi", "Bengali", "Urdu", "Tamil", "Telugu", "Chinese",
+    "Cantonese", "Japanese", "Korean", "Vietnamese", "Thai", "Indonesian",
+    "Malay", "Filipino", "Swahili", "Romanian", "Hungarian",
+]
+
+# Scripts written without spaces between words: chunk/QA by character there.
+_NO_SPACE_SCRIPTS = re.compile(r'[぀-ヿ㐀-䶿一-鿿가-힯฀-๿က-႟຀-໿ក-៿]')
+
+
+def resolve_language(name):
+    """Map a user-facing language name/code to (display_name, omnivoice_code).
+
+    Returns (display, None) for auto-detect. Raises ValueError if OmniVoice
+    does not know the language.
+    """
+    if name is None or not str(name).strip() or str(name).strip().lower() in ("auto", "auto-detect", "none"):
+        return "Auto-detect", None
+    raw = str(name).strip()
+    from omnivoice.utils.lang_map import LANG_IDS, LANG_NAME_TO_ID
+    if raw in LANG_IDS:
+        return raw, raw
+    code = LANG_NAME_TO_ID.get(raw.lower())
+    if code:
+        return raw.title() if raw.islower() else raw, code
+    raise ValueError(
+        f"'{raw}' is not a language OmniVoice knows. Use a full name such as "
+        f"'Spanish' or an ISO code such as 'es'.")
+
+
+# Spelled-out numbers are ignored by the quality check: Whisper often writes
+# "thirty" as "30", which is not a rendering error.
+_NUMBER_WORDS = frozenset(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty "
+    "sixty seventy eighty ninety hundred thousand million billion trillion first "
+    "second third fourth fifth sixth seventh eighth ninth tenth percent dollars".split())
+
+
+def all_language_names():
+    from omnivoice.utils.lang_map import LANG_NAMES
+    return sorted(n.title() for n in LANG_NAMES)
+
 
 # ============================================================================
-# SMART IMPORT FEATURE
+# PRONUNCIATION DICTIONARY
 # ============================================================================
 
-def smart_import_audio(input_path, log_callback=None):
-    """
-    Optimizes audio file for voice cloning:
-    - Finds best 5-second segment if file is long
-    - Strips silence
-    - Exports as WAV (Original Sample Rate)
-    """
-    from pydub import AudioSegment
-    import numpy as np
+# CMU / ARPAbet phonemes understood by OmniVoice's bracket syntax, e.g.
+# "[AE1 CH AH0 S AH0 N]" for "Acheson". Vowels take a stress digit:
+# 1 = primary, 2 = secondary, 0 = unstressed.
+ARPABET_VOWELS = {"AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW"}
+ARPABET_CONSONANTS = {"B", "CH", "D", "DH", "F", "G", "HH", "JH", "K", "L", "M", "N", "NG", "P", "R", "S",
+                      "SH", "T", "TH", "V", "W", "Y", "Z", "ZH"}
 
+
+def normalize_pronunciation(value):
+    """Validate a dictionary entry's pronunciation and return it cleaned up.
+
+    Two forms are accepted:
+      * phonemes in brackets: "[AE1 CH AH0 S AH0 N]" (English, most reliable)
+      * a "sounds like" respelling: "Atcheson" (any language)
+    Raises ValueError with a helpful message for malformed phonemes.
+    """
+    value = " ".join(str(value).split())
+    if not value:
+        raise ValueError("Pronunciation is empty.")
+    if not value.startswith("["):
+        if "[" in value or "]" in value:
+            raise ValueError("Use brackets only around a full phoneme spelling, e.g. [AE1 CH AH0 S AH0 N].")
+        return value
+    if not value.endswith("]"):
+        raise ValueError("Phoneme spelling must end with ']'.")
+    tokens = value[1:-1].upper().split()
+    if not tokens:
+        raise ValueError("Phoneme spelling is empty.")
+    bad = []
+    for tok in tokens:
+        base, stress = tok.rstrip("012"), tok[len(tok.rstrip("012")):]
+        if base in ARPABET_VOWELS and stress in ("0", "1", "2"):
+            continue
+        if base in ARPABET_VOWELS and stress == "":
+            bad.append(f"{tok} (vowels need a stress digit: {tok}0, {tok}1 or {tok}2)")
+        elif base in ARPABET_CONSONANTS and stress == "":
+            continue
+        else:
+            bad.append(tok)
+    if bad:
+        raise ValueError("Unknown phoneme(s): " + ", ".join(bad) +
+                         "\nVowels: " + " ".join(sorted(ARPABET_VOWELS)) +
+                         "\nConsonants: " + " ".join(sorted(ARPABET_CONSONANTS)))
+    return "[" + " ".join(tokens) + "]"
+
+
+# ============================================================================
+# SMART IMPORT (reference clip selection)
+# ============================================================================
+
+# OmniVoice clones best from 3-10 s of clean speech that starts and ends on a
+# pause. A clip that starts or stops mid-word makes the model's transcript and
+# audio disagree, which shows up as garbled words at the start of chunks.
+# Every chunk re-reads the reference, so its length also sets render speed:
+# a 7 s clip renders ~1.5x faster than a 15 s one.
+REF_MIN_S, REF_TARGET_S, REF_MAX_S = 4.0, 8.0, 10.5
+
+
+def _frame_db(samples, sr, frame_ms=20):
+    hop = max(1, int(sr * frame_ms / 1000))
+    n = len(samples) // hop
+    if n == 0:
+        return np.array([]), hop
+    frames = samples[: n * hop].reshape(n, hop)
+    rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    return 20 * np.log10(rms + 1e-9), hop
+
+
+def select_reference_segment(samples, sr, min_s=REF_MIN_S, target_s=REF_TARGET_S, max_s=REF_MAX_S):
+    """Pick the best (start, end) sample range for voice cloning.
+
+    The range always starts and ends inside a pause (never mid-word), lasts
+    between min_s and max_s seconds, and is chosen for dense, evenly-voiced
+    speech close to target_s seconds. Returns None if no pause-bounded range
+    fits (caller should then keep the audio as-is).
+    """
+    db, hop = _frame_db(samples, sr)
+    if len(db) == 0:
+        return None
+    fps = sr / hop
+    loud = np.percentile(db, 95)
+    is_speech = db > max(loud - 30.0, -60.0)
+
+    # Pauses: runs of >=180 ms below the speech threshold. A file edge only
+    # counts if it is actually silent (>=80 ms) - clips are often cut mid-word.
+    min_pause, min_edge = int(0.18 * fps), max(1, int(0.08 * fps))
+    pauses = []  # (first_silent_frame, last_silent_frame+1)
+    i, n = 0, len(db)
+    while i < n:
+        if not is_speech[i]:
+            j = i
+            while j < n and not is_speech[j]:
+                j += 1
+            at_edge = i == 0 or j == n
+            if j - i >= min_pause or (at_edge and j - i >= min_edge):
+                pauses.append((i, j))
+            i = j
+        else:
+            i += 1
+
+    pad = int(0.2 * fps)
+    best, best_score = None, -1e9
+    for a in range(len(pauses)):
+        start = max(pauses[a][0], pauses[a][1] - pad)
+        for b in range(a + 1, len(pauses)):
+            end = min(pauses[b][1], pauses[b][0] + pad)
+            dur = (end - start) / fps
+            if dur < min_s:
+                continue
+            if dur > max_s:
+                break
+            seg_speech = is_speech[start:end]
+            density = seg_speech.mean()
+            voiced = db[start:end][seg_speech]
+            evenness = 1.0 / (1.0 + (voiced.std() if len(voiced) else 10.0) / 6.0)
+            closeness = 1.0 - abs(dur - target_s) / max_s
+            score = density * 0.5 + evenness * 0.3 + closeness * 0.2
+            if score > best_score:
+                best, best_score = (start * hop, min(len(samples), end * hop)), score
+    return best
+
+
+def _load_mono(path):
+    """Load any audio file as mono float32 (pydub handles mp3/m4a via ffmpeg)."""
+    try:
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+        return data.mean(axis=1), sr
+    except Exception:
+        from pydub import AudioSegment
+        seg = AudioSegment.from_file(path).set_channels(1)
+        arr = np.array(seg.get_array_of_samples()).astype(np.float32)
+        return arr / float(1 << (8 * seg.sample_width - 1)), seg.frame_rate
+
+
+def _edge_fade(samples, sr, ms=15):
+    n = min(len(samples) // 2, int(sr * ms / 1000))
+    if n > 0:
+        samples = samples.copy()
+        samples[:n] *= np.linspace(0.0, 1.0, n, dtype=np.float32)
+        samples[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
+    return samples
+
+
+def smart_import_audio(input_path, log_callback=None, output_dir="VOX-Output"):
+    """
+    Prepare an audio file for voice cloning:
+    - mono, original sample rate, volume untouched
+    - picks a 4-10 s stretch of clean, dense speech that begins and ends on a
+      pause (never cuts a word in half)
+    """
     def log(msg):
         if log_callback:
             log_callback(msg)
 
-    try:
-        log("Smart Import: Loading audio file...")
+    log("Smart Import: Loading audio file...")
+    samples, sr = _load_mono(input_path)
+    total = len(samples) / sr
 
-        audio = AudioSegment.from_file(input_path)
-        original_duration = len(audio) / 1000
-        audio = audio.set_channels(1)
-        log("Smart Import: Converted to mono (Volume untouched)")
+    rng = select_reference_segment(samples, sr)
+    if rng is None:
+        log("Smart Import: No clean pause-to-pause segment found, keeping the whole clip "
+            "(for best results use 5-10 s of clear speech with pauses).")
+        start, end = 0, len(samples)
+    else:
+        start, end = rng
+    clip = _edge_fade(samples[start:end], sr)
 
-        if len(audio) <= 20000:
-            log("Smart Import: File is short, optimizing...")
-            audio = strip_silence(audio, silence_thresh=-40, padding=100)
-            output_dir = "VOX-Output"
-            os.makedirs(output_dir, exist_ok=True)
-            output_path = os.path.join(output_dir, "master_voice_optimized.wav")
-            audio.export(output_path, format="wav")
-            duration_msg = f"{len(audio)/1000:.1f}s"
-            return output_path, f"Optimized {duration_msg} clip"
+    os.makedirs(output_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(input_path))[0]
+    stem = "".join(c for c in stem if c.isalnum() or c in " -_").strip() or "voice"
+    output_path = os.path.join(output_dir, f"{stem}_optimized.wav")
+    sf.write(output_path, clip, sr)
 
-        log("Smart Import: Analyzing speech patterns for best 15s clip...")
-        best_segment, segment_start = find_best_speech_segment(audio, target_duration=15000)
-        best_segment = strip_silence(best_segment, silence_thresh=-40, padding=100)
+    s0, s1 = start / sr, end / sr
+    return output_path, (f"Selected {s1 - s0:.1f}s of clean speech "
+                         f"({int(s0 // 60)}:{s0 % 60:04.1f}-{int(s1 // 60)}:{s1 % 60:04.1f} of {total:.1f}s), "
+                         f"starting and ending on a pause")
 
-        output_dir = "VOX-Output"
-        os.makedirs(output_dir, exist_ok=True)
-        output_path = os.path.join(output_dir, "master_voice_optimized.wav")
-        best_segment.export(output_path, format="wav")
-
-        start_min = int(segment_start // 60)
-        start_sec = int(segment_start % 60)
-        end_time = segment_start + (len(best_segment) / 1000)
-        end_min = int(end_time // 60)
-        end_sec = int(end_time % 60)
-
-        time_range = f"{start_min}:{start_sec:02d}-{end_min}:{end_sec:02d}"
-        return output_path, f"Extracted best {len(best_segment)/1000:.1f}s from {original_duration:.1f}s file ({time_range})"
-
-    except Exception as e:
-        if log_callback: log_callback(f"Smart Import error: {str(e)}")
-        raise
-
-
-def find_best_speech_segment(audio, target_duration=5000):
-    from pydub import AudioSegment
-    import numpy as np
-
-    samples = np.array(audio.get_array_of_samples())
-    sample_rate = audio.frame_rate
-    frame_length = int(sample_rate * 0.01)
-    num_frames = len(samples) // frame_length
-
-    rms_values = []
-    for i in range(num_frames):
-        start = i * frame_length
-        end = start + frame_length
-        frame = samples[start:end]
-        rms = np.sqrt(np.mean(frame.astype(float) ** 2))
-        rms_values.append(rms)
-
-    rms_values = np.array(rms_values)
-    if rms_values.max() > 0:
-        rms_values = rms_values / rms_values.max()
-
-    speech_threshold = 0.1
-    window_size_ms = target_duration
-    step_size_ms = 1000
-
-    window_size_frames = int((window_size_ms / 1000) * (sample_rate / frame_length))
-    step_size_frames = int((step_size_ms / 1000) * (sample_rate / frame_length))
-
-    best_score = -1
-    best_start_frame = 0
-
-    for start_frame in range(0, max(1, num_frames - window_size_frames + 1), step_size_frames):
-        end_frame = min(start_frame + window_size_frames, num_frames)
-        window_rms = rms_values[start_frame:end_frame]
-        speech_frames = np.sum(window_rms > speech_threshold)
-        total_frames = len(window_rms)
-        speech_density = speech_frames / total_frames if total_frames > 0 else 0
-
-        is_speech = window_rms > speech_threshold
-        transitions = np.sum(np.diff(is_speech.astype(int)) != 0)
-        continuity_score = 1.0 / (1.0 + transitions * 0.1)
-
-        score = speech_density * 0.7 + continuity_score * 0.3
-        if score > best_score:
-            best_score = score
-            best_start_frame = start_frame
-
-    start_ms = int((best_start_frame * frame_length / sample_rate) * 1000)
-    end_ms = min(start_ms + window_size_ms, len(audio))
-    return audio[start_ms:end_ms], start_ms / 1000
-
-
-def strip_silence(audio, silence_thresh=-40, padding=200):
-    from pydub.silence import detect_nonsilent
-    nonsilent_ranges = detect_nonsilent(audio, min_silence_len=100, silence_thresh=silence_thresh)
-    if not nonsilent_ranges:
-        return audio
-    start_trim = max(0, nonsilent_ranges[0][0] - padding)
-    end_trim = min(len(audio), nonsilent_ranges[-1][1] + padding)
-    return audio[start_trim:end_trim].fade_in(duration=50).fade_out(duration=50)
 
 
 # ============================================================================
@@ -186,8 +304,9 @@ def strip_silence(audio, silence_thresh=-40, padding=200):
 # ============================================================================
 
 class AudioEngine:
-    def __init__(self, log_callback=print, batch_size=5, chunk_size=250,
-                 guidance_scale=2.0, num_step=32, class_temperature=0.0, speed=1.0):
+    def __init__(self, log_callback=print, batch_size=2, chunk_size=400,
+                 guidance_scale=2.0, num_step=32, class_temperature=0.0, speed=1.0,
+                 language="English", quality_check=True):
         self.log = log_callback
         self.batch_size = batch_size
         self.chunk_size = chunk_size
@@ -196,6 +315,14 @@ class AudioEngine:
         self.num_step = num_step
         self.class_temperature = class_temperature
         self.speed = speed
+        self.quality_check = quality_check
+        self.pronunciations = {}
+        self._pron_re = None
+        try:
+            self.set_language(language)
+        except ValueError as e:
+            self.log(f"{e} Falling back to auto-detect.")
+            self.language_name, self.language = "Auto-detect", None
 
         # Background music state
         self.bg_music_enabled = False
@@ -521,191 +648,120 @@ class AudioEngine:
             self.log(f"Error applying background music: {e}")
             return audio_segment
 
+
     # -------------------------------------------------------------------
-    # Voice Design
+    # Generation helpers
+    # -------------------------------------------------------------------
+
+    # Pauses inserted between rendered chunks.
+    SENTENCE_PAUSE_MS = 300
+    PARAGRAPH_PAUSE_MS = 750
+    CHAPTER_LEAD_MS = 500
+    CHAPTER_TAIL_MS = 1200
+
+    # Final loudness: OmniVoice output sits around -28 dB, well below
+    # audiobook norms (ACX: -18 to -23 dB RMS, peaks under -3 dB).
+    LOUDNORM = "loudnorm=I=-19:TP=-3:LRA=11"
+
+    # Quality check thresholds
+    QA_MAX_WORD_ERROR = 0.25     # >25% of words wrong => re-render
+    QA_RATE_LOW, QA_RATE_HIGH = 0.55, 1.8   # chars/sec vs book median
+    QA_MAX_ATTEMPTS = 3          # first try + 2 retries
+
+    def set_language(self, language):
+        """Set synthesis language by name or ISO code ('Auto-detect' = None)."""
+        display, code = resolve_language(language)
+        self.language_name, self.language = display, code
+        return display
+
+    def _is_english(self):
+        return self.language in (None, "en")
+
+    def _gen_kwargs(self):
+        return dict(
+            language=self.language,
+            guidance_scale=self.guidance_scale,
+            num_step=self.num_step,
+            class_temperature=self.class_temperature,
+            speed=self.speed,
+            fade_duration=0.0,
+            pad_duration=0.0,
+        )
+
+    @staticmethod
+    def _to_numpy(wav):
+        if hasattr(wav, 'cpu'):
+            wav = wav.cpu().float().numpy()
+        return np.asarray(wav, dtype=np.float32).reshape(-1)
+
+    def _load_voice(self, voice_path):
+        """Load a reference voice, trimming long clips to a pause-bounded 4-10 s
+        segment (long or mid-word clips are a major source of artifacts)."""
+        samples, sr = _load_mono(voice_path)
+        dur = len(samples) / sr
+        if dur > REF_MAX_S + 0.5:
+            rng = select_reference_segment(samples, sr)
+            if rng:
+                samples = _edge_fade(samples[rng[0]:rng[1]], sr)
+                self.log(f"Voice clip is {dur:.1f}s; using a clean {len(samples) / sr:.1f}s "
+                         f"segment that starts and ends on a pause.")
+        return samples, sr
+
+    def _make_voice_prompt(self, voice_path):
+        samples, sr = self._load_voice(voice_path)
+        return self.model.create_voice_clone_prompt(
+            ref_audio=(torch.from_numpy(samples), sr), ref_text=None)
+
+    # -------------------------------------------------------------------
+    # Voice Design / Clone previews
     # -------------------------------------------------------------------
 
     def create_voice_design(self, text, description, output_filename="preview_design.wav"):
         output_path = os.path.join(self.output_dir, output_filename)
-        self.log(f"Generating Voice Design...")
-
-        audio_list = self.model.generate(
-            text=text,
-            instruct=description,
-            guidance_scale=self.guidance_scale,
-            num_step=self.num_step,
-            class_temperature=self.class_temperature,
-            speed=self.speed,
-            fade_duration=0.0,
-            pad_duration=0.0,
-        )
-        wav_out = audio_list[0]
-
-        if hasattr(wav_out, 'cpu'):
-            wav_cpu = wav_out.cpu().float().numpy()
-        else:
-            wav_cpu = wav_out
-
-        sf.write(output_path, wav_cpu, self.model.sampling_rate)
+        self.log("Generating Voice Design...")
+        kw = self._gen_kwargs()
+        kw.update(fade_duration=0.1, pad_duration=0.1)
+        wav = self.model.generate(text=self._prepare_text(text), instruct=description, **kw)[0]
+        sf.write(output_path, self._to_numpy(wav), self.model.sampling_rate)
         return output_path
-
-    # -------------------------------------------------------------------
-    # Voice Clone Preview
-    # -------------------------------------------------------------------
 
     def create_voice_clone_preview(self, text, ref_audio_path, output_filename="preview_clone.wav"):
         output_path = os.path.join(self.output_dir, output_filename)
-        self.log(f"Cloning voice...")
-
-        audio_list = self.model.generate(
-            text=text,
-            ref_audio=ref_audio_path,
-            guidance_scale=self.guidance_scale,
-            num_step=self.num_step,
-            class_temperature=self.class_temperature,
-            speed=self.speed,
-            fade_duration=0.0,
-            pad_duration=0.0,
-        )
-        wav_out = audio_list[0]
-
-        if hasattr(wav_out, 'cpu'):
-            wav_cpu = wav_out.cpu().float().numpy()
-        else:
-            wav_cpu = wav_out
-
-        sf.write(output_path, wav_cpu, self.model.sampling_rate)
+        self.log("Cloning voice...")
+        prompt = self._make_voice_prompt(ref_audio_path)
+        kw = self._gen_kwargs()
+        kw.update(fade_duration=0.1, pad_duration=0.1)
+        wav = self.model.generate(text=self._prepare_text(text), voice_clone_prompt=prompt, **kw)[0]
+        sf.write(output_path, self._to_numpy(wav), self.model.sampling_rate)
         return output_path
 
     # -------------------------------------------------------------------
-    # Book Rendering (TXT file)
+    # Book rendering (TXT and manifest share one pipeline)
     # -------------------------------------------------------------------
 
     def render_book(self, text_file_path, master_voice_path, progress_callback=None, stop_event=None):
-        self.log("Step 1/3: Creating voice clone prompt...")
-        voice_prompt = self.model.create_voice_clone_prompt(
-            ref_audio=master_voice_path,
-            ref_text=None,
-        )
-
-        self.log("Step 2/3: Reading text...")
-        original_book_name = os.path.splitext(os.path.basename(text_file_path))[0]
-
         if text_file_path.lower().endswith((".epub", ".pdf")):
             raise RuntimeError("Please convert EPUB/PDF to TXT first or use the BookSmith tab.")
-
         with open(text_file_path, 'r', encoding='utf-8') as f:
             full_text = f.read()
-
-        chunks = self._chunk_text(full_text)
-        total_chunks = len(chunks)
-        self.log(f"Starting render of {total_chunks} chunks.")
-
-        indexed_chunks = [(i, c) for i, c in enumerate(chunks) if c.strip()]
-        indexed_chunks.sort(key=lambda x: len(x[1]), reverse=True)
-
-        results_cache = {}
-        processed_count = 0
-
-        for i in range(0, len(indexed_chunks), self.batch_size):
-            if stop_event and stop_event.is_set():
-                self.log("Render stopped by user.")
-                return None
-
-            batch_items = indexed_chunks[i:i + self.batch_size]
-            batch_indices = [item[0] for item in batch_items]
-            batch_texts = [item[1] for item in batch_items]
-
-            if self.device == "cuda":
-                torch.cuda.empty_cache()
-            if i % 5 == 0 and i > 0:
-                gc.collect()
-                if self.device == "cuda":
-                    torch.cuda.synchronize()
-
-            if i % 20 == 0:
-                self._log_vram(f"Batch {i // self.batch_size}")
-
-            try:
-                batch_start = time.time()
-
-                audio_list = self.model.generate(
-                    text=batch_texts,
-                    voice_clone_prompt=voice_prompt,
-                    guidance_scale=self.guidance_scale,
-                    num_step=self.num_step,
-                    class_temperature=self.class_temperature,
-                    speed=self.speed,
-                    fade_duration=0.0,
-                    pad_duration=0.0,
-                )
-
-                for idx, wav, orig_idx in zip(range(len(audio_list)), audio_list, batch_indices):
-                    if hasattr(wav, 'cpu'):
-                        wav_np = wav.cpu().float().numpy()
-                    else:
-                        wav_np = wav
-
-                    voice_sig = os.path.basename(master_voice_path)
-                    chunk_hash = hashlib.md5((chunks[orig_idx] + voice_sig).encode('utf-8')).hexdigest()[:8]
-                    temp_wav = os.path.join(self.temp_dir, f"chunk_{orig_idx:04d}_{chunk_hash}.wav")
-                    sf.write(temp_wav, wav_np, self.model.sampling_rate)
-                    from pydub import AudioSegment
-                    results_cache[orig_idx] = AudioSegment.from_wav(temp_wav)
-
-                duration = time.time() - batch_start
-                processed_count += len(batch_items)
-                speed_per_chunk = duration / len(batch_items)
-                progress_pct = (processed_count / total_chunks) * 100
-                timestamp = datetime.now().strftime("%H:%M:%S")
-
-                if self.device == "cuda":
-                    reserved = torch.cuda.memory_reserved() / 1024**3
-                    self.log(f"[{timestamp}] Done {processed_count}/{total_chunks} ({progress_pct:.0f}%) | {speed_per_chunk:.2f}s/chunk | VRAM: {reserved:.1f}GB")
-                else:
-                    self.log(f"[{timestamp}] Done {processed_count}/{total_chunks} ({progress_pct:.0f}%) | {speed_per_chunk:.2f}s/chunk")
-
-                if progress_callback:
-                    progress_callback(processed_count / total_chunks)
-
-            except Exception as e:
-                self.log(f"Error in batch: {e}")
-                gc.collect()
-                if self.device == "cuda":
-                    torch.cuda.empty_cache()
-                continue
-
-        self.log("Step 3/3: Stitching audio in correct order...")
-        from pydub import AudioSegment
-
-        silence_gap = AudioSegment.silent(duration=250)
-        audio_segments = []
-        for i in range(total_chunks):
-            if i in results_cache:
-                audio_segments.append(results_cache[i])
-            else:
-                self.log(f"Warning: Chunk {i} failed to render.")
-
-        if audio_segments:
-            final_audio = audio_segments[0].fade_in(50).fade_out(50)
-            for seg in audio_segments[1:]:
-                processed_seg = seg.fade_in(50).fade_out(50)
-                final_audio += silence_gap + processed_seg
-
-            # Mix in background music (use first track for flat TXT renders)
-            final_audio = self._apply_background_music(final_audio, chapter_idx=0)
-
-            out_path = os.path.join(self.output_dir, f"{original_book_name}_audiobook.mp3")
-            final_audio.export(out_path, format="mp3")
-            self.log(f"SUCCESS: Saved to {out_path}")
-            self._clear_temp_dir()
-            return out_path
-        else:
-            raise RuntimeError("No audio generated.")
-
-    # -------------------------------------------------------------------
-    # Manifest-based Rendering (for BookSmith / JSON manifests)
-    # -------------------------------------------------------------------
+        name = os.path.splitext(os.path.basename(text_file_path))[0]
+        chapters = [{"label": name, "text": full_text}]
+        files = self._render_chapters(chapters, master_voice_path, name, progress_callback, stop_event)
+        if files is None:
+            return None
+        out_path = os.path.join(self.output_dir, f"{name}_audiobook.mp3")
+        cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-i', files[0], '-af', self.LOUDNORM,
+               '-ar', str(self.model.sampling_rate), '-c:a', 'libmp3lame', '-b:a', '128k', out_path]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
+        if proc.returncode != 0:
+            raise RuntimeError(f"FFMPEG failed to write MP3:\n{proc.stderr}")
+        os.unlink(files[0])
+        try:
+            os.rmdir(os.path.dirname(files[0]))  # only removes it if empty
+        except OSError:
+            pass
+        self.log(f"SUCCESS: Saved to {out_path}")
+        return out_path
 
     def render_from_manifest_dict(self, manifest, master_voice_path, progress_callback=None, stop_event=None, chunk_size=None):
         return self._render_from_manifest_data(manifest, master_voice_path, progress_callback, stop_event, chunk_size=chunk_size)
@@ -716,150 +772,275 @@ class AudioEngine:
         return self._render_from_manifest_data(manifest, master_voice_path, progress_callback, stop_event, chunk_size=chunk_size)
 
     def _render_from_manifest_data(self, manifest, master_voice_path, progress_callback=None, stop_event=None, chunk_size=None):
+        if chunk_size is not None:
+            self.chunk_size = int(chunk_size)
         book_title = manifest.get("title", "Untitled")
         author = manifest.get("author", "Unknown")
-        chapters_data = manifest.get("chapters", [])
+        chapters = []
+        for idx, ch in enumerate(manifest.get("chapters", [])):
+            chapters.append({"label": ch.get("label", f"Chapter {idx + 1}"),
+                             "id": ch.get("id", idx + 1), "text": ch.get("text", "")})
 
-        clean_title = "".join(c for c in book_title if c.isalnum() or c in ' -_').strip()
-        book_output_dir = os.path.join(self.output_dir, clean_title)
-        os.makedirs(book_output_dir, exist_ok=True)
-
-        self.log("Creating voice clone prompt...")
-        voice_prompt = self.model.create_voice_clone_prompt(
-            ref_audio=master_voice_path,
-            ref_text=None,
-        )
-
-        chapter_audio_files = []
-        chapters_info = []
-
-        for chapter_idx, chapter in enumerate(chapters_data):
-            if stop_event and stop_event.is_set():
-                return None
-
-            label = chapter.get("label", f"Chapter {chapter_idx + 1}")
-            text = chapter.get("text", "")
-            self.log(f"Rendering: {label}")
-
-            use_chunk_size = chunk_size if chunk_size is not None else self.chunk_size
-            chunks = self._chunk_text(text, max_chars=use_chunk_size)
-
-            indexed_chunks = [(i, c) for i, c in enumerate(chunks) if c.strip()]
-            indexed_chunks.sort(key=lambda x: len(x[1]), reverse=True)
-
-            results_cache = {}
-            processed_count = 0
-
-            for i in range(0, len(indexed_chunks), self.batch_size):
-                if stop_event and stop_event.is_set():
-                    return None
-
-                batch_items = indexed_chunks[i:i + self.batch_size]
-                batch_indices = [x[0] for x in batch_items]
-                batch_texts = [x[1] for x in batch_items]
-
-                if self.device == "cuda":
-                    torch.cuda.empty_cache()
-                if i % 5 == 0 and i > 0:
-                    gc.collect()
-                    if self.device == "cuda":
-                        torch.cuda.synchronize()
-
-                try:
-                    batch_start = time.time()
-
-                    audio_list = self.model.generate(
-                        text=batch_texts,
-                        voice_clone_prompt=voice_prompt,
-                        guidance_scale=self.guidance_scale,
-                        num_step=self.num_step,
-                        class_temperature=self.class_temperature,
-                        speed=self.speed,
-                        fade_duration=0.0,
-                        pad_duration=0.0,
-                    )
-
-                    from pydub import AudioSegment
-                    for wav, idx in zip(audio_list, batch_indices):
-                        if hasattr(wav, 'cpu'):
-                            wav_np = wav.cpu().float().numpy()
-                        else:
-                            wav_np = wav
-
-                        temp_wav = os.path.join(self.temp_dir, f"tmp_{chapter_idx}_{idx}.wav")
-                        sf.write(temp_wav, wav_np, self.model.sampling_rate)
-                        results_cache[idx] = AudioSegment.from_wav(temp_wav)
-                        os.unlink(temp_wav)
-
-                    duration = time.time() - batch_start
-                    processed_count += len(batch_items)
-                    speed = duration / len(batch_items)
-                    timestamp = datetime.now().strftime("%H:%M:%S")
-
-                    if self.device == "cuda":
-                        reserved = torch.cuda.memory_reserved() / 1024**3
-                        self.log(f"[{timestamp}] Done {processed_count}/{len(chunks)} | {speed:.2f}s/chunk | VRAM: {reserved:.1f}GB")
-                    else:
-                        self.log(f"[{timestamp}] Done {processed_count}/{len(chunks)} | {speed:.2f}s/chunk")
-
-                except Exception as e:
-                    self.log(f"Batch error: {e}")
-                    gc.collect()
-                    continue
-
-            from pydub import AudioSegment
-            audio_segments = []
-            for i in range(len(chunks)):
-                if i in results_cache:
-                    audio_segments.append(results_cache[i])
-
-            if audio_segments:
-                silence_gap = AudioSegment.silent(duration=250)
-                final = audio_segments[0].fade_in(50).fade_out(50)
-                for s in audio_segments[1:]:
-                    processed_seg = s.fade_in(50).fade_out(50)
-                    final += silence_gap + processed_seg
-
-                # Mix in background music for this chapter
-                final = self._apply_background_music(final, chapter_idx=chapter_idx)
-
-                fname = f"{chapter.get('id', chapter_idx + 1):02d}_{label}".replace(" ", "_") + ".wav"
-                out_path = os.path.join(book_output_dir, fname)
-                final.export(out_path, format="wav")
-                chapter_audio_files.append(out_path)
-                chapters_info.append({'title': label})
-
-                if progress_callback:
-                    progress_callback((chapter_idx + 1) / len(chapters_data))
-
-            self.log(f"Chapter {chapter_idx + 1} complete. Performing memory cleanup...")
-            del results_cache
-            del audio_segments
-            gc.collect()
-            if self.device == "cuda":
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
-
-        if chapter_audio_files:
-            clean_author = "".join(c for c in author if c.isalnum() or c in ' -_').strip()
-            filename = f"{clean_title} - {clean_author}.m4b" if clean_author else f"{clean_title}.m4b"
-            m4b_path = os.path.join(book_output_dir, filename)
-
-            self._create_m4b_with_chapters(chapter_audio_files, chapters_info, m4b_path, book_title=book_title, artist=author)
-
-            self.log("Cleaning up intermediate chapter files...")
-            for fname in os.listdir(book_output_dir):
-                if fname.endswith(".wav") or (not fname.endswith(".m4b") and not fname.endswith(".json")):
-                    try:
-                        full_path = os.path.join(book_output_dir, fname)
-                        if os.path.isfile(full_path):
-                            os.unlink(full_path)
-                    except Exception:
-                        pass
-
-            return m4b_path
-        else:
+        clean_title = "".join(c for c in book_title if c.isalnum() or c in ' -_').strip() or "Untitled"
+        files = self._render_chapters(chapters, master_voice_path, clean_title, progress_callback, stop_event)
+        if files is None:
+            return None
+        if not files:
             raise RuntimeError("No audio generated")
+
+        book_output_dir = os.path.dirname(files[0])
+        clean_author = "".join(c for c in author if c.isalnum() or c in ' -_').strip()
+        filename = f"{clean_title} - {clean_author}.m4b" if clean_author else f"{clean_title}.m4b"
+        m4b_path = os.path.join(book_output_dir, filename)
+        chapters_info = [{'title': ch["label"]} for ch in chapters if ch.get("_file")]
+        self._create_m4b_with_chapters(files, chapters_info, m4b_path, book_title=book_title, artist=author)
+
+        self.log("Cleaning up intermediate chapter files...")
+        for f in files:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        self.log(f"SUCCESS: Saved to {m4b_path}")
+        return m4b_path
+
+    def _cache_key_base(self, voice_path):
+        h = hashlib.md5()
+        with open(voice_path, 'rb') as f:
+            h.update(f.read())
+        h.update(json.dumps([self.language, self.guidance_scale, self.num_step,
+                             self.class_temperature, round(self.speed, 3), self.chunk_size]).encode())
+        return h.hexdigest()
+
+    def _render_chapters(self, chapters, master_voice_path, book_name, progress_callback, stop_event):
+        """Render every chapter and write one WAV per chapter.
+
+        All chunks of the whole book are batched together (sorted by length) so
+        the GPU always works on full, evenly-sized batches. Each finished chunk
+        is cached on disk, so a stopped or crashed render resumes where it left
+        off. Returns the list of chapter WAV paths, or None if stopped.
+        """
+        t_start = time.time()
+        self.log(f"Language: {self.language_name} | steps {self.num_step} | guidance {self.guidance_scale} | "
+                 f"chunk {self.chunk_size} chars | batch {self.batch_size} | "
+                 f"quality check {'ON' if self.quality_check else 'OFF'}")
+
+        self.log("Preparing voice...")
+        voice_prompt = self._make_voice_prompt(master_voice_path)
+
+        # Plan all chunks
+        base = self._cache_key_base(master_voice_path)
+        cache_dir = os.path.join(self.temp_dir, "chunk_cache", hashlib.md5((base + book_name).encode()).hexdigest()[:12])
+        os.makedirs(cache_dir, exist_ok=True)
+        items = []  # dicts: text, pause_ms, chapter, path
+        for ci, ch in enumerate(chapters):
+            for text, pause in self._plan_chunks(ch["text"], self.chunk_size):
+                # Keyed on the text actually spoken, so editing the
+                # pronunciation dictionary re-renders only affected chunks.
+                key = hashlib.md5((base + self._prepare_text(text)).encode('utf-8')).hexdigest()[:16]
+                items.append({"text": text, "pause": pause, "chapter": ci,
+                              "path": os.path.join(cache_dir, f"{key}.wav")})
+        if not items:
+            raise RuntimeError("No text to render.")
+
+        todo = [it for it in items if not os.path.exists(it["path"])]
+        done_before = len(items) - len(todo)
+        if done_before:
+            self.log(f"Resuming: {done_before}/{len(items)} chunks already rendered.")
+        self.log(f"Rendering {len(todo)} chunks across {len(chapters)} chapter(s)...")
+
+        ok = self._render_items(todo, voice_prompt, len(items), done_before, progress_callback, stop_event)
+        if not ok:
+            self.log("Render stopped. Progress is saved - render the same book again to resume.")
+            return None
+
+        # Assemble chapters
+        self.log("Assembling chapters...")
+        book_output_dir = os.path.join(self.output_dir, book_name)
+        os.makedirs(book_output_dir, exist_ok=True)
+        sr = self.model.sampling_rate
+        files = []
+        for ci, ch in enumerate(chapters):
+            ch_items = [it for it in items if it["chapter"] == ci]
+            if not ch_items:
+                continue
+            parts = [np.zeros(int(sr * self.CHAPTER_LEAD_MS / 1000), dtype=np.float32)]
+            for k, it in enumerate(ch_items):
+                audio, _ = sf.read(it["path"], dtype="float32")
+                parts.append(audio)
+                pause = self.CHAPTER_TAIL_MS if k == len(ch_items) - 1 else it["pause"]
+                parts.append(np.zeros(int(sr * pause / 1000), dtype=np.float32))
+            chapter_audio = np.concatenate(parts)
+            chapter_audio = self._apply_background_music_np(chapter_audio, sr, ci)
+
+            safe_label = "".join(c if c.isalnum() or c in " -_" else "_" for c in ch["label"]).strip().replace(" ", "_")[:80]
+            out_path = os.path.join(book_output_dir, f"{ci + 1:02d}_{safe_label or 'chapter'}.wav")
+            sf.write(out_path, np.clip(chapter_audio, -1.0, 1.0), sr, subtype="PCM_16")
+            ch["_file"] = out_path
+            files.append(out_path)
+
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        total_audio = sum(sf.info(f).duration for f in files)
+        elapsed = time.time() - t_start
+        self.log(f"Rendered {total_audio / 60:.1f} min of audio in {elapsed / 60:.1f} min "
+                 f"({total_audio / max(elapsed, 1e-6):.1f}x real-time).")
+        return files
+
+    def _render_items(self, todo, voice_prompt, total, done_before, progress_callback, stop_event):
+        """Generate audio for every item in `todo`, writing each to item['path'].
+        Returns False if stopped by the user."""
+        sr = self.model.sampling_rate
+        pending = sorted(todo, key=lambda it: -len(it["text"]))
+        attempts = {id(it): 0 for it in pending}
+        best = {}  # id -> (score, audio) best attempt so far, used if all retries fail QA
+        batch_size = max(1, int(self.batch_size))
+        done = done_before
+        rates = []  # chars/sec of accepted chunks, for the speaking-rate check
+        n_retried = 0
+
+        while pending:
+            if stop_event and stop_event.is_set():
+                return False
+            batch, pending = pending[:batch_size], pending[batch_size:]
+            t0 = time.time()
+            try:
+                wavs = self.model.generate(text=[self._prepare_text(it["text"]) for it in batch],
+                                           voice_clone_prompt=voice_prompt, **self._gen_kwargs())
+            except torch.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                if batch_size == 1:
+                    raise
+                batch_size = max(1, batch_size // 2)
+                self.log(f"Out of GPU memory - lowering batch size to {batch_size} and retrying.")
+                pending = batch + pending
+                continue
+            wavs = [self._to_numpy(w) for w in wavs]
+            gen_time = time.time() - t0
+
+            verdicts = self._quality_check(batch, wavs, sr, rates) if self.quality_check else [(True, 0.0, "")] * len(batch)
+            retry = []
+            for it, wav, (passed, score, reason) in zip(batch, wavs, verdicts):
+                attempts[id(it)] += 1
+                prev = best.get(id(it))
+                if prev is None or score < prev[0]:
+                    best[id(it)] = (score, wav)
+                if passed or attempts[id(it)] >= self.QA_MAX_ATTEMPTS:
+                    final = wav if passed else best[id(it)][1]
+                    if not passed:
+                        self.log(f"  ! Kept best of {self.QA_MAX_ATTEMPTS} attempts ({reason}): \"{it['text'][:70]}...\"")
+                    sf.write(it["path"], final, sr)
+                    best.pop(id(it), None)
+                    rates.append(len(it["text"]) / max(len(final) / sr, 1e-3))
+                    done += 1
+                else:
+                    n_retried += 1
+                    self.log(f"  ↻ Re-rendering chunk ({reason}): \"{it['text'][:60]}...\"")
+                    retry.append(it)
+            # Retries go to the front so they finish with their neighbours.
+            pending = retry + pending
+
+            audio_s = sum(len(w) for w in wavs) / sr
+            msg = f"[{datetime.now():%H:%M:%S}] {done}/{total} chunks ({100 * done / total:.0f}%) | {audio_s / max(gen_time, 1e-6):.1f}x real-time"
+            if self.device == "cuda":
+                free, total_mem = torch.cuda.mem_get_info()
+                msg += f" | VRAM free {free / 2**30:.1f} GB"
+                # On Windows, a nearly-full GPU silently spills into system RAM
+                # and gets many times slower instead of raising out-of-memory.
+                if free < 0.6 * 2**30 and batch_size > 1:
+                    batch_size = max(1, batch_size - max(1, batch_size // 4))
+                    msg += f" (low - batch lowered to {batch_size})"
+            self.log(msg)
+            if progress_callback:
+                progress_callback(done / total)
+
+        if n_retried:
+            self.log(f"Quality check re-rendered {n_retried} chunk(s).")
+        return True
+
+    # -------------------------------------------------------------------
+    # Quality check
+    # -------------------------------------------------------------------
+
+    def _ensure_asr(self):
+        if getattr(self.model, "_asr_pipe", None) is None:
+            self.log("Loading Whisper for quality checks...")
+            self.model.load_asr_model()
+        return self.model._asr_pipe
+
+    def _whisper_language(self):
+        if self.language is None:
+            return None
+        try:
+            from transformers.models.whisper.tokenization_whisper import LANGUAGES
+            return self.language if self.language in LANGUAGES else False
+        except Exception:
+            return None
+
+    @staticmethod
+    def _qa_tokens(text, by_char):
+        text = text.lower()
+        if by_char:
+            return [c for c in text if c.isalnum() and not c.isdigit()]
+        words = re.findall(r"[^\W\d_]+", text)
+        return [w for w in words if w not in _NUMBER_WORDS]
+
+    def _quality_check(self, batch, wavs, sr, rates):
+        """Return (passed, score, reason) per chunk.
+
+        Checks speaking rate against the book's running median (catches
+        stretched, rushed, truncated or silent output) and, where Whisper
+        supports the language, how many words actually came out right.
+        """
+        results = []
+        median_rate = float(np.median(rates)) if len(rates) >= 5 else None
+        wl = self._whisper_language()
+        heard = [None] * len(batch)
+        if wl is not False:
+            try:
+                asr = self._ensure_asr()
+                kw = {"generate_kwargs": {"language": wl, "task": "transcribe"}} if wl else {}
+                inputs = [{"raw": w, "sampling_rate": sr} for w in wavs]
+                outs = asr(inputs, batch_size=min(8, len(inputs)), **kw)
+                heard = [o["text"] for o in outs]
+            except Exception as e:
+                self.log(f"Quality check (ASR) unavailable: {e}")
+        for it, wav, hyp in zip(batch, wavs, heard):
+            text = it["text"]
+            dur = len(wav) / sr
+            rate = len(text) / max(dur, 1e-3)
+            reasons, score = [], 0.0
+            if dur < 0.3 or np.abs(wav).max() < 1e-3:
+                reasons.append("no audio")
+                score += 10
+            if median_rate and not (self.QA_RATE_LOW * median_rate <= rate <= self.QA_RATE_HIGH * median_rate):
+                reasons.append(f"speaking rate {rate / median_rate:.1f}x normal")
+                score += abs(np.log(rate / median_rate))
+            if hyp is not None:
+                by_char = bool(_NO_SPACE_SCRIPTS.search(text))
+                ref_t, hyp_t = self._qa_tokens(text, by_char), self._qa_tokens(hyp, by_char)
+                if len(ref_t) >= 3:
+                    sm = difflib.SequenceMatcher(None, ref_t, hyp_t, autojunk=False)
+                    errs = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal")
+                    wer = errs / len(ref_t)
+                    score += wer
+                    if wer > self.QA_MAX_WORD_ERROR:
+                        reasons.append(f"{wer:.0%} of words wrong")
+            results.append((not reasons, score, ", ".join(reasons)))
+        return results
+
+    # -------------------------------------------------------------------
+    # Background music on numpy audio
+    # -------------------------------------------------------------------
+
+    def _apply_background_music_np(self, audio, sr, chapter_idx):
+        if not self.bg_music_enabled or not self.bg_music_tracks:
+            return audio
+        from pydub import AudioSegment
+        pcm = (np.clip(audio, -1, 1) * 32767).astype(np.int16)
+        seg = AudioSegment(pcm.tobytes(), frame_rate=sr, sample_width=2, channels=1)
+        mixed = self._apply_background_music(seg, chapter_idx=chapter_idx)
+        mixed = mixed.set_frame_rate(sr).set_channels(1).set_sample_width(2)
+        return np.array(mixed.get_array_of_samples()).astype(np.float32) / 32768.0
 
     # -------------------------------------------------------------------
     # Helpers
@@ -889,15 +1070,58 @@ class AudioEngine:
         "cit", "sec", "min", "hr", "sq", "ft", "in", "lbs", "ch", "chs",
     ])
 
-    def _normalize_numbers_for_tts(self, text):
-        """Rewrite symbols OmniVoice reads poorly into spoken words."""
-        import re
+    _SENTENCE_END = '.!?。！？;؟।'
+    _CLOSING = set('"\')]”’』」）»')
 
+    def set_pronunciations(self, entries):
+        """entries: {word_or_phrase: pronunciation}. Matching is whole-word and
+        case-insensitive; possessives ("Acheson's") match too. Longer entries
+        win over shorter ones ("Achesonians" before "Acheson")."""
+        clean = {}
+        for word, pron in (entries or {}).items():
+            word = " ".join(str(word).split())
+            if word:
+                clean[word] = normalize_pronunciation(pron)
+        self.pronunciations = clean
+        if clean:
+            words = sorted(clean, key=len, reverse=True)
+            self._pron_lookup = {w.lower(): clean[w] for w in words}
+            self._pron_re = re.compile(r"(?<![\w\[])(" + "|".join(re.escape(w) for w in words) + r")(?![\w\]])",
+                                       re.IGNORECASE)
+        else:
+            self._pron_re = None
+
+    def _apply_pronunciations(self, text):
+        if not self._pron_re:
+            return text
+        return self._pron_re.sub(lambda m: self._pron_lookup[m.group(1).lower()], text)
+
+    def _prepare_text(self, text):
+        """Final per-chunk text cleanup before synthesis. (The quality check
+        compares against the original text, not this.)"""
+        if self._is_english():
+            text = self._normalize_numbers_for_tts(text)
+        return self._apply_pronunciations(text)
+
+    def preview_pronunciation(self, word, pronunciation, voice_path=None, output_filename="preview_pronunciation.wav"):
+        """Speak a word with a candidate pronunciation (in the master voice if given)."""
+        pron = normalize_pronunciation(pronunciation)
+        text = f"{pron}. I said, {pron}, and I will say it once more: {pron}."
+        kw = self._gen_kwargs()
+        kw.update(fade_duration=0.1, pad_duration=0.1)
+        if voice_path and os.path.exists(voice_path):
+            kw["voice_clone_prompt"] = self._make_voice_prompt(voice_path)
+        wav = self.model.generate(text=text, **kw)[0]
+        out = os.path.join(self.output_dir, output_filename)
+        sf.write(out, self._to_numpy(wav), self.model.sampling_rate)
+        return out
+
+    def _normalize_numbers_for_tts(self, text):
+        """Rewrite symbols OmniVoice reads poorly into spoken words (English)."""
         def _money_repl(m):
             num, scale = m.group(1), m.group(2) or ''
             return f'{num} {scale} dollars' if scale else f'{num} dollars'
 
-        # "$3.5 billion" -> "3.5 billion dollars"; "$2,000" -> "2,000 dollars"
         text = re.sub(r'\$(\d[\d,]*(?:\.\d+)?)(?:\s*(billion|million|trillion))?', _money_repl, text)
         text = re.sub(r'(\d[\d,]*(?:\.\d+)?)\s*%', r'\1 percent', text)
         text = text.replace('&', ' and ')
@@ -908,35 +1132,34 @@ class AudioEngine:
         Split text into sentences. Periods inside abbreviations (Mr., Dr., U.S.,
         p., etc.), single-letter initials and decimal numbers (3.5) are NOT
         treated as boundaries. Closing quotes directly after sentence-ending
-        punctuation are absorbed so `"No."` stays one sentence.
+        punctuation are absorbed so `"No."` stays one sentence. CJK/Arabic/
+        Devanagari sentence marks are recognised too.
         """
-        import re
         sentences = []
         current = []
         i, n = 0, len(text)
-        closing = set('"\')]”’』」）')
         while i < n:
             ch = text[i]
-            # Re-attach stray closing punctuation (e.g. a '!' after '?', or a
-            # quote left dangling by an earlier split) to the previous sentence.
-            if not current and sentences and ch in '.!?,;:)]}”’\'\"':
+            if not current and sentences and ch in '.!?,;:)]}”’\'"。！？':
                 sentences[-1] += ch
                 i += 1
                 continue
             current.append(ch)
-            if ch in '.!?':
+            if ch in self._SENTENCE_END:
+                if ch == ';' and self._is_english():
+                    i += 1  # keep semicolons inside English sentences
+                    continue
                 if ch == '.':
                     prev_digit = i > 0 and text[i - 1].isdigit()
                     next_digit = i + 1 < n and text[i + 1].isdigit()
                     if prev_digit and next_digit:
-                        i += 1  # decimal point, e.g. 3.5
+                        i += 1
                         continue
                     if self._period_is_abbreviation(''.join(current)):
-                        i += 1  # e.g. Mr., Dr., U.S., p.
+                        i += 1
                         continue
-                # absorb closing marks that directly follow (e.g. `"No."`)
                 j = i + 1
-                while j < n and text[j] in closing:
+                while j < n and text[j] in self._CLOSING:
                     current.append(text[j])
                     j += 1
                 sentences.append(''.join(current))
@@ -950,65 +1173,95 @@ class AudioEngine:
 
     def _period_is_abbreviation(self, text_up_to_dot):
         """True when the '.' just seen belongs to an abbreviation/initial."""
-        import re
         m = re.search(r'(\S+)$', text_up_to_dot)
         token = m.group(1) if m else ''
         base = token.rstrip('.,;:').lower()
         if base in self._ABBREVIATION_TOKENS:
             return True
-        # Single-letter initial, e.g. "A. Lincoln" or "J. Smith".
         return bool(re.fullmatch(r'[a-z]', base))
 
-    def _chunk_text(self, text, max_chars=None):
+    def _plan_chunks(self, text, max_chars=None):
         """
-        Chunk text into sentence-aligned pieces of at most max_chars.
+        Split text into sentence-aligned chunks of at most max_chars and return
+        [(chunk_text, pause_after_ms), ...].
 
-        Boundaries are detected abbreviation- and decimal-aware, so "Mr. Walt",
-        "U.S. policy" and "3.5 billion" are never split. Mid-sentence breaks
-        only happen as a last resort for very long sentences. Chunks stay small
-        enough that OmniVoice renders each one as a single continuous piece
-        instead of internally re-splitting it (which caused audible seams).
+        Paragraph breaks are kept: a chunk prefers to end at a paragraph end
+        once it is reasonably full, and gets a longer pause after it when it
+        does. Mid-sentence breaks only happen for sentences longer than
+        max_chars (at a comma or similar if possible). Chunks stay below
+        OmniVoice's ~30 s internal re-split threshold so each chunk renders
+        as one continuous piece.
         """
-        import re
         if max_chars is None:
             max_chars = self.chunk_size
-        text = re.sub(r'\r', '', text)
-        text = re.sub(r'\n+', ' ', text)
-        text = re.sub(r'[ \t]+', ' ', text).strip()
-        text = self._normalize_numbers_for_tts(text)
+        text = text.replace('\r', '')
+        paragraphs = [re.sub(r'\s+', ' ', p).strip() for p in re.split(r'\n\s*\n', text)]
+        # Single newlines inside a "paragraph" are usually hard-wrapped lines.
+        paragraphs = [p for p in paragraphs if p and re.search(r'\w', p)]
 
-        sentences = self._split_sentences(text)
-        chunks = []
+        sep = '' if paragraphs and _NO_SPACE_SCRIPTS.search(''.join(paragraphs[:3])) else ' '
+        plan = []
         curr = ""
-        for s in sentences:
-            s = s.strip()
-            if not s:
+        curr_ends_paragraph = False
+
+        def flush(pause):
+            nonlocal curr, curr_ends_paragraph
+            if curr.strip():
+                plan.append((curr.strip(), self.PARAGRAPH_PAUSE_MS if curr_ends_paragraph else pause))
+            curr = ""
+            curr_ends_paragraph = False
+
+        for p_idx, para in enumerate(paragraphs):
+            pieces = []
+            for s in self._split_sentences(para):
+                s = s.strip()
+                if not s:
+                    continue
+                if len(s) > max_chars:
+                    pieces.extend(self._split_long_sentence(s, max_chars, sep))
+                else:
+                    pieces.append(s)
+            for s in pieces:
+                if curr and len(curr) + len(sep) + len(s) > max_chars:
+                    flush(self.SENTENCE_PAUSE_MS)
+                curr = f"{curr}{sep}{s}" if curr else s
+                curr_ends_paragraph = False
+            # End of paragraph: close the chunk if it is reasonably full,
+            # otherwise let the next paragraph join it (avoids tiny chunks,
+            # which OmniVoice renders less reliably).
+            curr_ends_paragraph = bool(curr)
+            if len(curr) >= 0.6 * max_chars or p_idx == len(paragraphs) - 1:
+                flush(self.PARAGRAPH_PAUSE_MS)
+        flush(self.PARAGRAPH_PAUSE_MS)
+        return plan
+
+    def _split_long_sentence(self, s, max_chars, sep):
+        """Break an over-long sentence at clause punctuation, then words."""
+        parts, out = re.split(r'(?<=[,;:—–)])\s+', s), []
+        curr = ""
+        for part in parts:
+            if len(part) > max_chars:
+                words = part.split(' ') if sep else list(part)
+                for w in words:
+                    if curr and len(curr) + len(sep) + len(w) > max_chars:
+                        out.append(curr)
+                        curr = ""
+                    curr = f"{curr}{sep}{w}" if curr else w
                 continue
-            if len(s) > max_chars:
-                if curr:
-                    chunks.append(curr.strip())
-                    curr = ""
-                words = s.split()
-                temp = ""
-                for word in words:
-                    if len(temp) + len(word) + 1 < max_chars:
-                        temp += word + " "
-                    else:
-                        chunks.append(temp.strip())
-                        temp = word + " "
-                if temp:
-                    chunks.append(temp.strip())
-            elif len(curr) + len(s) < max_chars:
-                curr += s + " "
-            else:
-                chunks.append(curr.strip())
-                curr = s + " "
+            if curr and len(curr) + 1 + len(part) > max_chars:
+                out.append(curr)
+                curr = ""
+            curr = f"{curr} {part}" if curr else part
         if curr:
-            chunks.append(curr.strip())
-        return [c for c in chunks if c.strip()]
+            out.append(curr)
+        return out
+
+    def _chunk_text(self, text, max_chars=None):
+        """Backward-compatible: chunk texts only."""
+        return [c for c, _ in self._plan_chunks(text, max_chars)]
+
 
     def _create_m4b_with_chapters(self, chapter_audio_files, chapters_info, output_path, book_title=None, artist=None):
-        from pydub import AudioSegment
         try:
             concat_file = os.path.join(self.temp_dir, "concat_list.txt")
             with open(concat_file, 'w', encoding='utf-8') as f:
@@ -1019,7 +1272,7 @@ class AudioEngine:
             updated_chapters_info = []
             cumulative_ms = 0
             for f, c in zip(chapter_audio_files, chapters_info):
-                dur = len(AudioSegment.from_wav(f))
+                dur = int(round(sf.info(f).duration * 1000))
                 updated_chapters_info.append({'title': c['title'], 'start_ms': cumulative_ms, 'end_ms': cumulative_ms + dur})
                 cumulative_ms += dur
 
@@ -1028,7 +1281,8 @@ class AudioEngine:
                 f.write(self._generate_ffmetadata(updated_chapters_info, book_title=book_title, artist=artist))
 
             cmd = ['ffmpeg', '-f', 'concat', '-safe', '0', '-i', concat_file, '-i', metadata_file,
-                   '-map_metadata', '1', '-map', '0:a', '-c:a', 'aac', '-b:a', '64k', '-y', output_path]
+                   '-map_metadata', '1', '-map', '0:a', '-af', self.LOUDNORM, '-ar', str(self.model.sampling_rate),
+                   '-c:a', 'aac', '-b:a', '64k', '-y', output_path]
 
             process = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
             if process.returncode != 0:
